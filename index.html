@@ -41,7 +41,19 @@
     border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; cursor: pointer;
   }
   #deviceSel { min-width: 0; max-width: 220px; text-overflow: ellipsis; }
-  @media (max-width: 900px) { header { flex-wrap: wrap; } }
+  @media (max-width: 1100px) { header { flex-wrap: wrap; } }
+  #vol { width: 80px; accent-color: var(--press); }
+  #soundBtn[aria-pressed="true"] { background: var(--text); color: var(--bg); font-weight: 700; }
+  #micBtn[aria-pressed="true"] { background: var(--text); color: var(--bg); }
+  #recBtn { background: #c62828; border-color: #c62828; color: #fff; font-weight: 700; }
+  #recBtn.on { animation: pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity: .55; } }
+  #toast { display: none; position: fixed; top: 70px; left: 50%; transform: translateX(-50%); z-index: 30;
+    max-width: 90vw; padding: 12px 20px; border-radius: 10px; background: var(--panel);
+    border: 1px solid var(--ok); color: var(--text); font-size: 1.05rem; box-shadow: 0 8px 30px #000a; }
+  #toast.show { display: block; }
+  #toast.err { border-color: var(--bad); }
+  .credit { font-size: .8rem; opacity: .7; }
   select:focus-visible, button:focus-visible { outline: 3px solid var(--sustain); outline-offset: 2px; }
   #status { display: flex; align-items: center; gap: 8px; font-weight: 600; }
   #status::before { content: ""; width: 12px; height: 12px; border-radius: 50%; background: var(--bad); }
@@ -137,15 +149,13 @@
 
 <header>
   <h1 class="brand">Pankey</h1>
-  <label class="field">Teclado
-    <select id="deviceSel" aria-label="Dispositivo MIDI"></select>
-  </label>
+  <select id="deviceSel" aria-label="Dispositivo MIDI" title="Dispositivo MIDI"></select>
   <div id="status" role="status">Desconectado</div>
 
   <span class="spacer"></span>
 
-  <label class="field">Teclas
-    <select id="sizeSel" aria-label="Cantidad de teclas">
+  <label class="field">
+    <select id="sizeSel" aria-label="Cantidad de teclas" title="Cantidad de teclas">
       <option value="88">88</option>
       <option value="76">76</option>
       <option value="61">61</option>
@@ -159,11 +169,17 @@
     <button id="nAm" aria-pressed="true">C D E</button>
     <button id="nLa" aria-pressed="false">Do Re Mi</button>
   </div>
-  <button id="cleanBtn" aria-pressed="false" title="Oculta la barra superior (Esc para salir)">Pantalla limpia</button>
-  <button id="panic" title="Reset / Panic: apaga todas las notas y limpia el estado">Reset</button>
+  <button id="cleanBtn" aria-pressed="false" title="Pantalla limpia: oculta la barra (Esc para salir)">⛶</button>
+  <button id="panic" title="Reset / Panic: apaga todas las notas y limpia el estado">↺</button>
+  <button id="soundBtn" aria-pressed="false" title="Activar el piano interno">♪ Sonido</button>
+  <input id="vol" type="range" min="0" max="100" value="80" title="Volumen" aria-label="Volumen">
+  <button id="micBtn" aria-pressed="false" title="Grabar también mi voz (micrófono)">🎤</button>
+  <button id="folderBtn" title="Elegir la carpeta donde se guardan las grabaciones">📁</button>
+  <button id="recBtn" title="Grabar solo la ventana de Pankey">● REC</button>
 </header>
 
 <p id="banner" role="alert"></p>
+<div id="toast" role="status"></div>
 
 <main>
   <div id="chord" class="idle">—</div>
@@ -174,6 +190,7 @@
     <span><i style="background:var(--press)"></i>Tecla pisada</span>
     <span><i style="background:var(--sustain)"></i>Sostenida por pedal</span>
     <span id="pedal">Pedal</span>
+    <span class="credit">Piano: Salamander Grand Piano (A. Holm, CC BY 3.0)</span>
     <span id="hintBeg"><kbd>P</kbd>Modo principiante</span>
   </div>
 </main>
@@ -370,7 +387,8 @@ function updateKeyLabels() {
 /* =====================================================================
    4. LÓGICA DE NOTAS (sin teclas pegadas) Y SUSTAIN
    ===================================================================== */
-function noteOn(n) {
+function noteOn(n, vel = 90) {
+  startVoice(n, vel);
   state.physical.add(n);
   state.sustained.delete(n);      // si estaba retenida, ahora vuelve a estar pisada
   render();
@@ -378,16 +396,215 @@ function noteOn(n) {
 function noteOff(n) {
   if (!state.physical.delete(n)) return render();
   if (state.sustainOn) state.sustained.add(n);   // el pedal la retiene
+  else stopVoice(n);                              // sin pedal: se apaga el sonido
   render();
 }
 function setSustain(on) {
   state.sustainOn = on;
-  if (!on) state.sustained.clear();              // al soltar el pedal se apagan las retenidas
+  if (!on) {                                      // al soltar el pedal se apagan las retenidas
+    state.sustained.forEach((n) => stopVoice(n));
+    state.sustained.clear();
+  }
   render();
 }
 function panic() {
+  stopAllVoices();
   state.physical.clear(); state.sustained.clear(); state.sustainOn = false;
   render();
+}
+
+/* =====================================================================
+   4b. AUDIO: piano de muestras (Salamander) con Web Audio, sin librerías
+   Hay una muestra cada 3 semitonos; las demás notas se afinan cambiando
+   la velocidad de reproducción de la muestra más cercana.
+   ===================================================================== */
+const SAMPLE_BASE = "https://tonejs.github.io/audio/salamander/";
+const audio = { ctx: null, bus: null, master: null, recDest: null, buffers: new Map(), voices: new Map(), on: false, ready: false };
+
+const sampleName = (m) => SHARP[m % 12].replace("#", "s") + (Math.floor(m / 12) - 1);   // 27 -> "Ds1"
+
+async function loadSamples(onProgress) {
+  const roots = []; for (let m = 21; m <= 108; m += 3) roots.push(m);
+  let done = 0;
+  await Promise.all(roots.map(async (m) => {
+    const res = await fetch(SAMPLE_BASE + sampleName(m) + ".mp3");
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    audio.buffers.set(m, await audio.ctx.decodeAudioData(await res.arrayBuffer()));
+    onProgress(++done, roots.length);
+  }));
+}
+
+async function setSound(on) {
+  const btn = $("soundBtn");
+  if (!on) { stopAllVoices(); audio.on = false; btn.setAttribute("aria-pressed", false); return; }
+  try {
+    if (!audio.ctx) {                                  // se crea con un clic (requisito del navegador)
+      const ctx = audio.ctx = new (window.AudioContext || window.webkitAudioContext)();
+      audio.bus = ctx.createGain();                    // mezcla de todas las notas
+      audio.master = ctx.createGain(); audio.master.gain.value = $("vol").value / 100;
+      audio.recDest = ctx.createMediaStreamDestination();   // salida hacia la grabación (sin afectar el volumen)
+      audio.bus.connect(audio.master); audio.master.connect(ctx.destination);
+      audio.bus.connect(audio.recDest);
+    }
+    if (audio.ctx.state === "suspended") await audio.ctx.resume();
+    if (!audio.ready) {
+      btn.disabled = true;
+      await loadSamples((d, t) => { btn.textContent = "Cargando " + d + "/" + t; });
+      audio.ready = true;
+    }
+    audio.on = true; btn.setAttribute("aria-pressed", true);
+  } catch (err) {
+    console.error(err); audio.on = false; btn.setAttribute("aria-pressed", false);
+    toast("No se pudieron cargar los sonidos del piano. Revisá tu conexión a internet.", true);
+  } finally { btn.disabled = false; btn.textContent = "♪ Sonido"; }
+}
+
+function startVoice(note, vel) {
+  if (!audio.on) return;
+  stopVoice(note, 0.08);                               // si la nota ya sonaba, se vuelve a atacar
+  const root = Math.min(108, Math.max(21, Math.round((note - 21) / 3) * 3 + 21));
+  const buf = audio.buffers.get(root); if (!buf) return;
+  const ctx = audio.ctx, src = ctx.createBufferSource(), g = ctx.createGain();
+  src.buffer = buf; src.playbackRate.value = Math.pow(2, (note - root) / 12);
+  g.gain.value = Math.pow(Math.max(vel, 8) / 127, 1.4);   // la velocidad MIDI controla el volumen
+  src.connect(g); g.connect(audio.bus); src.start();
+  src.onended = () => { g.disconnect(); if (audio.voices.get(note)?.src === src) audio.voices.delete(note); };
+  audio.voices.set(note, { src, g });
+}
+function stopVoice(note, release = 0.35) {
+  const v = audio.voices.get(note); if (!v) return;
+  audio.voices.delete(note);
+  const t = audio.ctx.currentTime;
+  v.g.gain.cancelScheduledValues(t); v.g.gain.setValueAtTime(v.g.gain.value, t);
+  v.g.gain.linearRampToValueAtTime(0, t + release); v.src.stop(t + release + 0.05);
+}
+function stopAllVoices() { [...audio.voices.keys()].forEach((n) => stopVoice(n, 0.05)); }
+
+/* =====================================================================
+   4c. GRABACIÓN: solo la ventana de Pankey, guardada en carpeta/AAAA-MM-DD/
+   ===================================================================== */
+let toastTimer = null;
+function toast(msg, isErr) {
+  const t = $("toast"); t.textContent = msg; t.className = "show" + (isErr ? " err" : "");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.className = ""; }, 7000);
+}
+
+// Guarda la carpeta elegida en IndexedDB para no pedirla de nuevo
+const idb = {
+  open: () => new Promise((ok, no) => {
+    const r = indexedDB.open("pankey", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+  }),
+  async get(k) { const db = await this.open(); return new Promise((ok) => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => ok(q.result); q.onerror = () => ok(null); }); },
+  async set(k, v) { const db = await this.open(); return new Promise((ok) => { const tx = db.transaction("kv", "readwrite"); tx.objectStore("kv").put(v, k); tx.oncomplete = ok; tx.onerror = ok; }); },
+};
+
+// Devuelve la carpeta lista para escribir, o null (entonces se descarga normalmente)
+async function prepareFolder(forcePick) {
+  try {
+    let h = forcePick ? null : await idb.get("dir");
+    if (h) {
+      const o = { mode: "readwrite" };
+      if ((await h.queryPermission(o)) === "granted" || (await h.requestPermission(o)) === "granted") return h;
+      return null;
+    }
+    if (!window.showDirectoryPicker) return null;
+    h = await window.showDirectoryPicker({ mode: "readwrite", id: "pankey" });
+    await idb.set("dir", h); return h;
+  } catch (e) { return null; }
+}
+
+const rec = { recorder: null, chunks: [], mime: "", timer: null, t0: 0, dirPromise: null, mic: null, mixCtx: null };
+let micOn = false;   // incluir micrófono en la grabación
+
+function pickMime() {
+  const list = ["video/mp4;codecs=avc1.64001F,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm"];
+  return list.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+}
+
+async function startRec() {
+  if (!navigator.mediaDevices?.getDisplayMedia || !window.MediaRecorder) {
+    return toast("Este navegador no puede grabar la pantalla. Usá Chrome o Edge.", true);
+  }
+  // 1) Micrófono (si está activado). Si falla, se graba igual sin voz.
+  rec.mic = null; rec.mixCtx = null;
+  if (micOn) {
+    try {
+      rec.mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    } catch (e) { toast("No se pudo usar el micrófono (revisá el permiso). Se graba sin tu voz.", true); }
+  }
+  // 2) Ventana de Pankey
+  let disp;
+  try {
+    // preferCurrentTab: Chrome ofrece directamente la pestaña/ventana de Pankey
+    disp = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: 30, displaySurface: "browser" }, audio: false,
+      preferCurrentTab: true, selfBrowserSurface: "include",
+    });
+  } catch (e) {
+    if (rec.mic) rec.mic.getTracks().forEach((t) => t.stop());
+    return toast("Grabación cancelada.", true);
+  }
+
+  const tracks = [...disp.getVideoTracks()];
+  if (rec.mic) {
+    // Mezcla voz + piano de Pankey en una sola pista de audio
+    rec.mixCtx = new (window.AudioContext || window.webkitAudioContext)();
+    await rec.mixCtx.resume();
+    const dest = rec.mixCtx.createMediaStreamDestination();
+    rec.mixCtx.createMediaStreamSource(rec.mic).connect(dest);
+    if (audio.on) rec.mixCtx.createMediaStreamSource(audio.recDest.stream).connect(dest);
+    tracks.push(...dest.stream.getAudioTracks());
+  } else if (audio.on) {
+    tracks.push(...audio.recDest.stream.getAudioTracks());   // el audio sale directo del piano de Pankey
+  }
+  rec.mime = pickMime(); rec.chunks = []; rec.dirPromise = null;
+  const r = rec.recorder = new MediaRecorder(new MediaStream(tracks), { mimeType: rec.mime || undefined, videoBitsPerSecond: 5000000 });
+  r.ondataavailable = (e) => { if (e.data.size) rec.chunks.push(e.data); };
+  r.onstop = finishRec;
+  disp.getVideoTracks()[0].addEventListener("ended", () => { if (r.state !== "inactive") r.stop(); });   // botón "Dejar de compartir" de Chrome
+  r.start(1000);
+
+  rec.t0 = Date.now();
+  const btn = $("recBtn"); btn.classList.add("on");
+  const tick = () => { const s = Math.floor((Date.now() - rec.t0) / 1000); btn.textContent = "■ " + String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); };
+  tick(); rec.timer = setInterval(tick, 500);
+  if (!audio.on && !rec.mic) toast("Grabando sin audio: activá ♪ Sonido o 🎤 para que se escuche algo.");
+  else if (rec.mic && !audio.on) toast("Grabando tu voz. El piano no se escucha en el video: activá ♪ Sonido si lo querés incluir.");
+}
+
+function stopRec() {
+  const r = rec.recorder; if (!r || r.state === "inactive") return;
+  r.stop();
+  rec.dirPromise = prepareFolder();     // se pide la carpeta ahora, mientras el clic todavía cuenta como gesto del usuario
+}
+
+async function finishRec() {
+  clearInterval(rec.timer);
+  const btn = $("recBtn"); btn.classList.remove("on"); btn.textContent = "● REC";
+  if (rec.mic) { rec.mic.getTracks().forEach((t) => t.stop()); rec.mic = null; }
+  if (rec.mixCtx) { rec.mixCtx.close(); rec.mixCtx = null; }
+  rec.recorder.stream.getVideoTracks().forEach((t) => t.stop());   // solo el video: el audio del piano se reutiliza en la próxima grabación
+  const blob = new Blob(rec.chunks, { type: rec.mime || "video/webm" });
+  const ext = (rec.mime || "").includes("mp4") ? "mp4" : "webm";
+  const pad = (n) => String(n).padStart(2, "0"), d = new Date();
+  const day = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+  const name = "Pankey_" + day + "_" + pad(d.getHours()) + "-" + pad(d.getMinutes()) + "-" + pad(d.getSeconds()) + "." + ext;
+
+  const dir = await (rec.dirPromise || prepareFolder());
+  if (dir) {
+    try {
+      const sub = await dir.getDirectoryHandle(day, { create: true });
+      const w = await (await sub.getFileHandle(name, { create: true })).createWritable();
+      await w.write(blob); await w.close();
+      return toast("Guardado en " + dir.name + "/" + day + "/" + name);
+    } catch (e) { console.error(e); }
+  }
+  // Respaldo: descarga normal a la carpeta Descargas
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  toast("Se descargó en tu carpeta Descargas: " + name + (window.showDirectoryPicker ? " (tocá 📁 para elegir una carpeta fija)" : ""));
 }
 
 /* =====================================================================
@@ -396,7 +613,7 @@ function panic() {
 function handleMessage(ev) {
   const [status, d1, d2] = ev.data;
   const type = status & 0xF0;                    // ignora el canal
-  if (type === 0x90 && d2 > 0) noteOn(d1);                     // Note On
+  if (type === 0x90 && d2 > 0) noteOn(d1, d2);                     // Note On
   else if (type === 0x80 || (type === 0x90 && d2 === 0)) noteOff(d1); // Note Off
   else if (type === 0xB0) {
     if (d1 === 64) setSustain(d2 >= 64);                       // Pedal sustain
@@ -508,6 +725,17 @@ window.addEventListener("keydown", (e) => {
   setBeginner(!state.beginner);
 });
 $("panic").onclick = panic;
+function setMic(on) {
+  micOn = on; localStorage.setItem("mic", on ? "1" : "0"); $("micBtn").setAttribute("aria-pressed", on);
+}
+$("micBtn").onclick = () => setMic(!micOn);
+$("soundBtn").onclick = () => setSound(!audio.on);
+$("vol").addEventListener("input", (e) => { if (audio.master) audio.master.gain.value = e.target.value / 100; });
+$("recBtn").onclick = () => (rec.recorder && rec.recorder.state === "recording" ? stopRec() : startRec());
+$("folderBtn").onclick = async () => {
+  const h = await prepareFolder(true);
+  toast(h ? "Carpeta de grabaciones: " + h.name : "No se eligió ninguna carpeta.", !h);
+};
 window.addEventListener("resize", fitChord);
 
 // Tocar con el mouse/dedo (útil para probar sin teclado)
@@ -526,9 +754,11 @@ try {
   state.latin = localStorage.getItem("latin") === "1";
   state.beginner = localStorage.getItem("beginner") === "1";
   state.flats = localStorage.getItem("flats") === "1";
+  micOn = localStorage.getItem("mic") === "1";
 } catch (e) { /* localStorage no disponible: se usan los valores por defecto */ }
 $("sizeSel").value = String(state.size);
 setNotation(state.latin);
+$("micBtn").setAttribute("aria-pressed", micOn);
 $("aSh").setAttribute("aria-pressed", !state.flats); $("aFl").setAttribute("aria-pressed", state.flats);
 $("hintBeg").classList.toggle("on", state.beginner);
 buildKeyboard();
